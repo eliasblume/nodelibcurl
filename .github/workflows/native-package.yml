@@ -1,0 +1,170 @@
+name: Release verified native package
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful native build run on this exact master commit
+        required: true
+        type: string
+      operation:
+        description: Reserve the name once, publish via OIDC, or retry GitHub release only
+        required: true
+        type: choice
+        options: [stage, publish, release-only]
+
+permissions: {}
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'eliasblume/nodelibcurl' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      archive: ${{ steps.package.outputs.archive }}
+      digest: ${{ steps.package.outputs.digest }}
+    steps:
+      - name: Require this commit and a successful six-platform build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID" |
+            jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              .path == ".github/workflows/build.yml" and .head_repository.full_name == $repo and
+              .head_branch == "master" and .head_sha == $sha and
+              (.event == "push" or .event == "workflow_dispatch") and
+              .status == "completed" and .conclusion == "success"'
+      - &download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.run_id }}
+          name: package
+      - id: package
+        name: Validate the archive and record its digest
+        run: |
+          set -euo pipefail
+          files=(eliasblume-nodelibcurl-*.tgz)
+          test "${#files[@]}" -eq 1
+          file="${files[0]}"
+          tar -xOzf "$file" package/package.json > manifest.json
+          jq -e '
+            .name == "@eliasblume/nodelibcurl" and (.version | test("^[0-9]+[.][0-9]+[.][0-9]+-native[.][0-9]+$")) and
+            .repository.url == "git+https://github.com/eliasblume/nodelibcurl.git" and
+            .publishConfig == {"access":"public","registry":"https://registry.npmjs.org/"} and
+            .scripts == null and (.dependencies | keys) == ["tslib"] and .engines.node == "26.x"' manifest.json
+          version=$(jq -r .version manifest.json)
+          test "$file" = "eliasblume-nodelibcurl-$version.tgz"
+          test "$(sha256sum "$file")" = "$(cat SHA256SUMS)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "archive=$file" >> "$GITHUB_OUTPUT"
+          echo "digest=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  stage:
+    if: inputs.operation == 'stage'
+    needs: verify
+    environment: npm-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - *download
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - &digest
+        name: Check the verified bytes again
+        env:
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum --check -
+      - name: Reserve the initial package name with a staged upload
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+        run: |
+          set -euo pipefail
+          test -n "$NODE_AUTH_TOKEN"
+          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/stage.npmrc"
+          trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          npm stage publish "./$ARCHIVE" --access public --tag latest --ignore-scripts --registry=https://registry.npmjs.org/ --loglevel=warn
+
+  publish:
+    if: inputs.operation == 'publish'
+    needs: verify
+    environment: npm-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - *download
+      - *node
+      - *digest
+      - name: Publish to npm using the environment-bound trusted publisher
+        env:
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+        run: npm publish "./$ARCHIVE" --access public --tag latest --provenance --ignore-scripts --registry=https://registry.npmjs.org/ --loglevel=warn
+
+  release:
+    if: >-
+      always() && !cancelled() && needs.verify.result == 'success' &&
+      (needs.publish.result == 'success' || inputs.operation == 'release-only')
+    needs: [verify, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - *download
+      - *digest
+      - name: Require npm provenance and compare the registry tarball
+        env:
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          url='https://registry.npmjs.org/@eliasblume%2Fnodelibcurl'
+          for i in {1..20}; do
+            if curl --fail --silent --show-error --max-time 10 "$url" > registry.json &&
+              jq -e --arg v "$VERSION" '
+                .["dist-tags"].latest == $v and
+                (.versions[$v].dist.attestations.provenance.predicateType | startswith("https://slsa.dev/provenance/"))' registry.json
+            then break; fi
+            test "$i" -lt 20
+            sleep 5
+          done
+          test "$(jq -r --arg v "$VERSION" '.versions[$v].dist.integrity' registry.json)" = "sha512-$(openssl dgst -sha512 -binary "$ARCHIVE" | openssl base64 -A)"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 60 \
+            "https://registry.npmjs.org/@eliasblume/nodelibcurl/-/nodelibcurl-$VERSION.tgz" -o registry.tgz
+          cmp "$ARCHIVE" registry.tgz
+          sha256sum "$ARCHIVE" > SHA256SUMS
+      - name: Release the identical archive and checksum
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$VERSION" "$ARCHIVE" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "node-libcurl $VERSION for Node.js 26" --prerelease \
+            --notes "pnpm add -E @eliasblume/nodelibcurl@$VERSION
+
+          Includes Linux glibc, Linux musl and Windows binaries on x64 and ARM64. The release archive is byte-identical to the npm package."
