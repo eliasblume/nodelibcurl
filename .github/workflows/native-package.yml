@@ -7,10 +7,10 @@ on:
         required: true
         type: string
       operation:
-        description: Reserve the name once, publish via OIDC, or retry GitHub release only
+        description: Publish via OIDC or retry the GitHub release only
         required: true
         type: choice
-        options: [stage, publish, release-only]
+        options: [publish, release-only]
 
 permissions: {}
 concurrency:
@@ -69,40 +69,6 @@ jobs:
           echo "archive=$file" >> "$GITHUB_OUTPUT"
           echo "digest=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-  stage:
-    if: inputs.operation == 'stage'
-    needs: verify
-    environment: npm-release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - *download
-      - &node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: '26.15.1'
-          package-manager-cache: false
-      - &digest
-        name: Check the verified bytes again
-        env:
-          ARCHIVE: ${{ needs.verify.outputs.archive }}
-          DIGEST: ${{ needs.verify.outputs.digest }}
-        run: printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum --check -
-      - name: Reserve the initial package name with a staged upload
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_BOOTSTRAP_TOKEN }}
-          ARCHIVE: ${{ needs.verify.outputs.archive }}
-        run: |
-          set -euo pipefail
-          test -n "$NODE_AUTH_TOKEN"
-          export NPM_CONFIG_USERCONFIG="$RUNNER_TEMP/stage.npmrc"
-          trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
-          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-          npm stage publish "./$ARCHIVE" --access public --tag latest --ignore-scripts --registry=https://registry.npmjs.org/ --loglevel=warn
-
   publish:
     if: inputs.operation == 'publish'
     needs: verify
@@ -115,8 +81,16 @@ jobs:
       id-token: write
     steps:
       - *download
-      - *node
-      - *digest
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - &digest
+        name: Check the verified bytes again
+        env:
+          ARCHIVE: ${{ needs.verify.outputs.archive }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: printf '%s  %s\n' "$DIGEST" "$ARCHIVE" | sha256sum --check -
       - name: Publish to npm using the environment-bound trusted publisher
         env:
           ARCHIVE: ${{ needs.verify.outputs.archive }}

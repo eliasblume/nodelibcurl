@@ -1,7 +1,7 @@
 {
   "name": "nodelibcurl-build",
   "private": true,
-  "version": "5.2.0-native.1",
+  "version": "5.2.0-native.2",
   "description": "Packaging and smoke checks for the prebuilt Node.js 26 distribution",
   "license": "MIT",
   "engines": { "node": "26.x" },
