@@ -102,7 +102,7 @@ jobs:
       (needs.publish.result == 'success' || inputs.operation == 'release-only')
     needs: [verify, publish]
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: write
@@ -116,14 +116,19 @@ jobs:
         run: |
           set -euo pipefail
           url='https://registry.npmjs.org/@eliasblume%2Fnodelibcurl'
-          for i in {1..20}; do
-            if curl --fail --silent --show-error --max-time 10 "$url" > registry.json &&
+          # npm can acknowledge publication before latest and provenance are both visible.
+          deadline=$((SECONDS + 600))
+          while true; do
+            if curl --fail --silent --show-error --max-time 10 -H 'Cache-Control: no-cache' "$url" > registry.json &&
               jq -e --arg v "$VERSION" '
                 .["dist-tags"].latest == $v and
-                (.versions[$v].dist.attestations.provenance.predicateType | startswith("https://slsa.dev/provenance/"))' registry.json
+                (.versions[$v].dist.attestations.provenance.predicateType // "" | startswith("https://slsa.dev/provenance/"))' registry.json > /dev/null
             then break; fi
-            test "$i" -lt 20
-            sleep 5
+            if (( SECONDS >= deadline )); then
+              echo "::error::Timed out waiting for npm to serve $VERSION as latest with provenance. Retry release-only with the same build run."
+              exit 1
+            fi
+            sleep 10
           done
           test "$(jq -r --arg v "$VERSION" '.versions[$v].dist.integrity' registry.json)" = "sha512-$(openssl dgst -sha512 -binary "$ARCHIVE" | openssl base64 -A)"
           curl --fail --silent --show-error --retry 5 --retry-all-errors --max-time 60 \
